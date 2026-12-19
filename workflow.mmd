@@ -1,0 +1,8 @@
+flowchart TD
+    M["Mock semiconductor knowledge"] --> R["Researcher Agent<br/>Collect and structure evidence"]
+    R --> A["Analyst Agent<br/>Assess risks and recommend mitigations"]
+    A --> C["Critic Agent<br/>Check completeness and quality"]
+    C -->|Approved| P["Report Agent<br/>Produce client-ready report"]
+    P --> E([End])
+    C -->|Needs revision<br/>feedback + revisions below 2| A
+    C -->|Still insufficient<br/>revision limit reached| X([Stop without report])
