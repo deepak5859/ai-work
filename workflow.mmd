@@ -1,6 +1,8 @@
 flowchart TD
-    M["Mock semiconductor knowledge"] --> R["Researcher Agent<br/>Collect and structure evidence"]
-    R --> A["Analyst Agent<br/>Assess risks and recommend mitigations"]
+    M["Mock semiconductor knowledge"] -->|Embed and upsert| V["Chroma vector database<br/>Persistent storage · local embeddings"]
+    Q["Client question"] --> R["Researcher Agent<br/>Semantic retrieval from Chroma"]
+    V --> R
+    R -->|Retrieved evidence| A["Analyst Agent · Groq<br/>Evidence-grounded recommendations"]
     A --> C["Critic Agent<br/>Check completeness and quality"]
     C -->|Approved| P["Report Agent<br/>Produce client-ready report"]
     P --> E([End])

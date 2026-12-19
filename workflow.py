@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Callable, Literal, TypedDict
+import json
+import os
+from pathlib import Path
+from typing import Callable, Literal, Protocol, TypedDict
 
+import chromadb
+from dotenv import load_dotenv
+from groq import Groq
 from langgraph.graph import END, START, StateGraph
 
 
 MAX_REVISIONS = 2
+RETRIEVAL_TOP_K = 6
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+KNOWLEDGE_COLLECTION = "semiconductor_mock_knowledge"
+
+load_dotenv(Path(__file__).with_name(".env"))
 
 
 MOCK_KNOWLEDGE: list[dict[str, str]] = [
@@ -111,93 +122,236 @@ class WorkflowState(TypedDict, total=False):
 AgentNode = Callable[[WorkflowState], dict[str, object]]
 
 
-def researcher_agent(state: WorkflowState) -> dict[str, object]:
-    """Turn supplied mock knowledge into traceable, explicitly unverified evidence."""
+class KnowledgeCollection(Protocol):
+    def upsert(
+        self,
+        *,
+        ids: list[str],
+        documents: list[str],
+        metadatas: list[dict[str, str]],
+    ) -> object: ...
+
+    def query(
+        self,
+        *,
+        query_texts: list[str],
+        n_results: int,
+        where: dict[str, dict[str, list[str]]],
+        include: list[str],
+    ) -> dict[str, object]: ...
+
+
+def get_knowledge_collection():
+    """Return a persistent Chroma collection using its local default embeddings."""
+    db_path = Path(
+        os.environ.get(
+            "CHROMA_DB_DIR", str(Path(__file__).with_name("chroma_db"))
+        )
+    )
+    client = chromadb.PersistentClient(path=str(db_path))
+    return client.get_or_create_collection(name=KNOWLEDGE_COLLECTION)
+
+
+def researcher_agent(
+    state: WorkflowState,
+    *,
+    collection: KnowledgeCollection | None = None,
+) -> dict[str, object]:
+    """Embed mock knowledge in Chroma and retrieve evidence relevant to the question."""
     knowledge = state.get("mock_knowledge", [])
     if not knowledge:
         raise ValueError("mock_knowledge must contain at least one item")
+    question = state.get("question", "").strip()
+    if not question:
+        raise ValueError("The researcher requires a client question")
 
     evidence: list[Evidence] = []
+    source_ids: list[str] = []
+    documents: list[str] = []
+    metadatas: list[dict[str, str]] = []
     for index, item in enumerate(knowledge, start=1):
         required_fields = ("risk_area", "mock_observation", "validation_needed")
         if any(not item.get(field, "").strip() for field in required_fields):
             raise ValueError(f"Mock knowledge item {index} is missing required fields")
-        evidence.append(
+        source_id = f"mock_knowledge_{index:02}"
+        source_ids.append(source_id)
+        documents.append(
+            "\n".join(
+                (
+                    f"Risk area: {item['risk_area']}",
+                    f"Mock observation: {item['mock_observation']}",
+                    f"Validation needed: {item['validation_needed']}",
+                )
+            )
+        )
+        metadatas.append(
             {
-                "source_id": f"mock_knowledge_{index:02}",
+                "source_id": source_id,
                 "risk_area": item["risk_area"],
                 "mock_observation": item["mock_observation"],
                 "validation_needed": item["validation_needed"],
             }
         )
 
+    active_collection = (
+        collection if collection is not None else get_knowledge_collection()
+    )
+    active_collection.upsert(
+        ids=source_ids,
+        documents=documents,
+        metadatas=metadatas,
+    )
+    results = active_collection.query(
+        query_texts=[question],
+        n_results=min(len(source_ids), RETRIEVAL_TOP_K),
+        where={"source_id": {"$in": source_ids}},
+        include=["metadatas"],
+    )
+    result_metadatas = results.get("metadatas")
+    if not isinstance(result_metadatas, list) or not result_metadatas:
+        raise RuntimeError("Chroma returned no metadata for the research query")
+    retrieved = result_metadatas[0]
+    if not isinstance(retrieved, list) or not retrieved:
+        raise RuntimeError("Chroma returned no matching mock research evidence")
+
+    for metadata in retrieved:
+        if not isinstance(metadata, dict):
+            raise RuntimeError("Chroma returned malformed evidence metadata")
+        try:
+            values = {
+                field: metadata[field]
+                for field in (
+                    "source_id",
+                    "risk_area",
+                    "mock_observation",
+                    "validation_needed",
+                )
+            }
+            if any(
+                not isinstance(value, str) or not value.strip()
+                for value in values.values()
+            ):
+                raise RuntimeError("Chroma returned incomplete evidence metadata")
+            evidence.append(
+                {
+                    "source_id": values["source_id"],
+                    "risk_area": values["risk_area"],
+                    "mock_observation": values["mock_observation"],
+                    "validation_needed": values["validation_needed"],
+                }
+            )
+        except KeyError as exc:
+            raise RuntimeError(
+                f"Chroma evidence is missing required metadata: {exc.args[0]}"
+            ) from exc
+
     return {"evidence": evidence}
 
 
-def analyst_agent(state: WorkflowState) -> dict[str, object]:
-    """Develop a prioritized mitigation plan, incorporating any critic feedback."""
+def _create_groq_client() -> Groq:
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "GROQ_API_KEY is required. Add it to .env or export it in your shell."
+        )
+    return Groq(api_key=api_key)
+
+
+def analyst_agent(
+    state: WorkflowState,
+    *,
+    client: Groq | None = None,
+) -> dict[str, object]:
+    """Use Groq to create an evidence-grounded analysis, including critic feedback."""
     evidence = state.get("evidence", [])
     if not evidence:
         raise ValueError("The analyst requires researcher evidence")
 
-    mitigation_by_risk = {
-        "Geographic and sub-tier concentration": (
-            "Qualify an independent source where feasible; map critical sub-tiers "
-            "and test alternate-site recovery."
-        ),
-        "Capacity allocation and long lead times": (
-            "Secure capacity commitments tied to rolling forecasts and maintain "
-            "a scenario-based buffer for critical parts."
-        ),
-        "Lifecycle and qualification": (
-            "Establish lifecycle monitoring, change-notification terms, and a "
-            "prequalified alternate or redesign plan."
-        ),
-        "Geopolitical, trade, and regulatory exposure": (
-            "Map origin and routes, monitor applicable restrictions, and prepare "
-            "compliant alternate routes or sources."
-        ),
-        "Quality, authenticity, and traceability": (
-            "Buy through authorized channels, require lot-level traceability, and "
-            "risk-tier incoming inspection."
-        ),
-        "Demand and price volatility": (
-            "Use demand scenarios, review take-or-pay and price-adjustment terms, "
-            "and set inventory limits with finance."
-        ),
+    groq_client = client if client is not None else _create_groq_client()
+    prompt = {
+        "client_question": state.get("question", ""),
+        "research_evidence": evidence,
+        "critic_feedback_to_address": state.get("critic_feedback", []),
+        "output_requirements": {
+            "format": "JSON object with one key named analysis",
+            "analysis_item_fields": [
+                "risk_area",
+                "source_id",
+                "priority",
+                "rationale",
+                "mitigation",
+                "owner",
+                "validation",
+            ],
+            "instructions": (
+                "Use only the supplied evidence; do not invent facts or source IDs. "
+                "Prioritize risks and give actionable mitigations. Address every "
+                "critic feedback item on revisions."
+            ),
+        },
     }
-    assessments: list[RiskAssessment] = []
-    for item in evidence:
-        area = item["risk_area"]
-        assessments.append(
+    response = groq_client.chat.completions.create(
+        model=os.environ.get("GROQ_MODEL", DEFAULT_GROQ_MODEL),
+        temperature=0.1,
+        response_format={"type": "json_object"},
+        messages=[
             {
-                "risk_area": area,
-                "source_id": item["source_id"],
-                "priority": (
-                    "High"
-                    if area
-                    in {
-                        "Geographic and sub-tier concentration",
-                        "Capacity allocation and long lead times",
-                        "Quality, authenticity, and traceability",
-                    }
-                    else "Medium"
+                "role": "system",
+                "content": (
+                    "You are a semiconductor supply-chain risk analyst. "
+                    "Return valid JSON only, following the requested structure. "
+                    "Treat mock observations as unverified hypotheses."
                 ),
-                "rationale": item["mock_observation"],
-                "mitigation": mitigation_by_risk.get(
-                    area,
-                    "Assess exposure, identify a named mitigation owner, and qualify "
-                    "a fallback before increasing dependency.",
-                ),
-                "owner": "Supply-chain lead, with quality/procurement as applicable",
-                "validation": item["validation_needed"],
+            },
+            {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+        ],
+    )
+    content = response.choices[0].message.content
+    if not content:
+        raise ValueError("Groq returned an empty analysis")
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Groq returned invalid JSON for the analysis") from exc
+
+    assessments = parsed.get("analysis") if isinstance(parsed, dict) else None
+    if not isinstance(assessments, list):
+        raise ValueError("Groq analysis JSON must contain an 'analysis' list")
+    required_fields = (
+        "risk_area",
+        "source_id",
+        "priority",
+        "rationale",
+        "mitigation",
+        "owner",
+        "validation",
+    )
+    typed_assessments: list[RiskAssessment] = []
+    for index, assessment in enumerate(assessments, start=1):
+        if not isinstance(assessment, dict) or any(
+            not isinstance(assessment.get(field), str)
+            or not assessment[field].strip()
+            for field in required_fields
+        ):
+            raise ValueError(
+                f"Groq analysis item {index} is missing required string fields"
+            )
+        typed_assessments.append(
+            {
+                "risk_area": assessment["risk_area"],
+                "source_id": assessment["source_id"],
+                "priority": assessment["priority"],
+                "rationale": assessment["rationale"],
+                "mitigation": assessment["mitigation"],
+                "owner": assessment["owner"],
+                "validation": assessment["validation"],
             }
         )
 
     revisions = state.get("revision_count", 0)
     if state.get("analysis"):
         revisions += 1
-    return {"analysis": assessments, "revision_count": revisions}
+    return {"analysis": typed_assessments, "revision_count": revisions}
 
 
 def critic_agent(state: WorkflowState) -> dict[str, object]:
@@ -316,8 +470,12 @@ def build_workflow(
     return graph.compile()
 
 
-def run_mock_workflow() -> WorkflowState:
-    return build_workflow().invoke(
+def run_mock_workflow(
+    *,
+    researcher: AgentNode = researcher_agent,
+    analyst: AgentNode = analyst_agent,
+) -> WorkflowState:
+    return build_workflow(researcher=researcher, analyst=analyst).invoke(
         {
             "question": (
                 "What are the major supplier risks when expanding semiconductor "
